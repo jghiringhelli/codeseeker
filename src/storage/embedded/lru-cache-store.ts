@@ -100,6 +100,8 @@ export class LRUCacheStore implements ICacheStore {
           this.flush().catch(console.error);
         }
       }, this.flushIntervalSeconds * 1000);
+      // A background flush must never be the only thing keeping the process alive.
+      this.flushTimer.unref();
     }
   }
 

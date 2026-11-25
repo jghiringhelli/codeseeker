@@ -692,7 +692,7 @@ describe('Search Accuracy Benchmark: precision/recall matrix across all search_t
         const msg = regressions
           .map(r => `  ${r.queryId}/${r.mode} ${r.metric}: ${r.was} → ${r.now} (Δ=${r.delta.toFixed(2)})`)
           .join('\n');
-        fail(`Search quality regressions detected (threshold=${REGRESSION_THRESHOLD}):\n${msg}`);
+        throw new Error(`Search quality regressions detected (threshold=${REGRESSION_THRESHOLD}):\n${msg}`);
       }
     });
 
@@ -1259,7 +1259,7 @@ describe('Search Accuracy Benchmark (MultiLang): TypeScript / Python / Go – 8 
         const msg = regressions
           .map(r => `  ${r.queryId}/${r.mode} ${r.metric}: ${r.was} → ${r.now} (Δ=${r.delta.toFixed(2)})`)
           .join('\n');
-        fail(`MultiLang search quality regressions (threshold=${REGRESSION_THRESHOLD}):\n${msg}`);
+        throw new Error(`MultiLang search quality regressions (threshold=${REGRESSION_THRESHOLD}):\n${msg}`);
       }
     });
 
