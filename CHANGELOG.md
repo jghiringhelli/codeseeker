@@ -5,6 +5,15 @@ All notable changes to CodeSeeker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.3] - 2026-11-24
+
+### Fixed
+
+- **The CLI indexes PHP, Ruby, Go, Rust, Swift, Kotlin and Scala, and skips `vendor/`.**
+  The CLI indexing glob and the semantic-search config left these languages out, so a PHP
+  project showed 0 files to scan, and `vendor/` was not ignored. Reapplied from PR #1 by
+  Dariusz Gafka, which had sat unreviewed since February.
+
 ## [2.1.2] - 2026-09-21
 
 One fix, found by doing the thing the release notes claimed and watching it not happen.
