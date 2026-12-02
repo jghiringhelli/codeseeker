@@ -28,6 +28,8 @@ interface Corpus {
   dir: string;
   exts: string[];
   gt: GroundTruth[];
+  /** When set, supplies documents and queries itself instead of reading `dir`. */
+  build?: () => { names: string[]; texts: string[]; gt: GroundTruth[] };
 }
 
 const ROOT = path.join(__dirname, '..');
@@ -57,6 +59,52 @@ const CORPORA: Corpus[] = [
     gt: PARAPHRASE_MULTILANG_GT,
   },
 ];
+
+const SELF_CORPUS: Corpus = { name: 'self (src/, header comments)', dir: '', exts: [], gt: [], build: buildSelfCorpus };
+
+// ── self-corpus: this repository, queries derived from its own JSDoc ───────────────────
+//
+// Hundreds of queries with automatic ground truth and no author bias — the docstring-to-code
+// task that embedding models for code are trained on (and that a fine-tune would target).
+// Every JSDoc block is REMOVED from the documents; up to MAX_PER_FILE of them per file
+// become queries (first sentences, markup stripped) whose answer is the file they came from.
+// Caveats: identifiers in the remaining code can still leak into the match, and
+// near-duplicate files (two storage backends, say) make some queries ambiguous. Both depress
+// every method equally, so compare methods with each other and read absolute numbers lightly.
+
+const MAX_PER_FILE = 3;
+
+function buildSelfCorpus() {
+  const dir = path.join(ROOT, 'src');
+  const files = walk(dir, ['.ts']).filter(f => !f.endsWith('.d.ts'));
+  const names: string[] = [];
+  const texts: string[] = [];
+  const gt: GroundTruth[] = [];
+  const BLOCK = /\/\*\*([\s\S]*?)\*\//g;
+  for (const f of files) {
+    const raw = fs.readFileSync(f, 'utf-8').replace(/\r\n/g, '\n');
+    const rel = path.relative(dir, f).split(path.sep).join('/');
+    const queries: string[] = [];
+    for (const m of raw.matchAll(BLOCK)) {
+      const prose = m[1]
+        .split('\n')
+        .map(l => l.replace(/^\s*\*\s?/, '').trim())
+        .filter(l => l && !l.startsWith('@') && !l.startsWith('```'))
+        .join(' ');
+      const sentences = prose.match(/[^.!?]+[.!?]+(\s|$)/g) ?? [];
+      const q = sentences.slice(0, 2).join(' ').trim();
+      if (q.split(/\s+/).length >= 8) queries.push(q);
+    }
+    const body = raw.replace(BLOCK, '');
+    if (body.trim().length < 200) continue; // too small to retrieve meaningfully
+    names.push(rel);
+    texts.push(body);
+    queries.slice(0, MAX_PER_FILE).forEach((q, i) =>
+      gt.push({ id: `${rel}#${i}`, query: q, relevant: [rel], description: 'jsdoc' })
+    );
+  }
+  return { names, texts, gt };
+}
 
 function walk(dir: string, exts: string[], out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -119,6 +167,24 @@ function minmax(xs: number[]): number[] {
 }
 
 /**
+ * Score fusion as it would run in production: each retriever only returns its top `topN`
+ * candidates (documents it did not return score 0), lexical scores are scaled by the best
+ * lexical score, vector scores are min-max scaled over the returned candidates.
+ */
+function scoreFusionTopN(lex: number[], vec: number[], vecWeight: number, topN: number): number[] {
+  const top = (xs: number[]) => new Set(rankOf(xs).slice(0, topN));
+  const lt = top(lex), vt = top(vec);
+  const lmax = Math.max(...lex, 1e-9);
+  const vs = [...vt].map(i => vec[i]);
+  const vlo = Math.min(...vs), vhi = Math.max(...vs);
+  return lex.map((_, i) => {
+    const l = lt.has(i) && lex[i] > 0 ? lex[i] / lmax : 0;
+    const v = vt.has(i) ? (vhi > vlo ? (vec[i] - vlo) / (vhi - vlo) : 1) : 0;
+    return (1 - vecWeight) * l + vecWeight * v;
+  });
+}
+
+/**
  * Score fusion: unlike RRF it keeps the *magnitude* of each retriever's evidence, so a
  * lexical retriever that matched nothing useful (flat scores) contributes nothing.
  */
@@ -127,7 +193,7 @@ function scoreFusion(lex: number[], vec: number[], vecWeight: number): number[] 
   return l.map((x, i) => (1 - vecWeight) * x + vecWeight * v[i]);
 }
 
-interface Metrics { mrr: number; p1: number; recall5: number }
+interface Metrics { mrr: number; p1: number; recall5: number; mrrCi: number }
 
 function score(ranked: string[], relevant: string[]): Metrics {
   const rel = new Set(relevant);
@@ -137,10 +203,26 @@ function score(ranked: string[], relevant: string[]): Metrics {
     mrr: first < 0 ? 0 : 1 / (first + 1),
     p1: rel.has(ranked[0]) ? 1 : 0,
     recall5: top5.filter(f => rel.has(f)).length / rel.size,
+    mrrCi: 0,
   };
 }
 
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+
+/** Half-width of a 95% bootstrap confidence interval for the mean (seeded, reproducible). */
+function bootstrapCi(xs: number[], iters = 1000): number {
+  if (xs.length < 2) return 0;
+  let seed = 12345;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const means: number[] = [];
+  for (let i = 0; i < iters; i++) {
+    let sum = 0;
+    for (let j = 0; j < xs.length; j++) sum += xs[Math.floor(rnd() * xs.length)];
+    means.push(sum / xs.length);
+  }
+  means.sort((a, b) => a - b);
+  return (means[Math.floor(iters * 0.975)] - means[Math.floor(iters * 0.025)]) / 2;
+}
 
 // ── embedding ───────────────────────────────────────────────────────────────
 
@@ -157,24 +239,31 @@ const dot = (a: number[], b: number[]) => a.reduce((s, v, i) => s + v * b[i], 0)
 
 // ── main ────────────────────────────────────────────────────────────────────
 
-async function evalModel(model: string, dtype: string, maxChars: number) {
+async function evalModel(model: string, dtype: string, maxChars: number, corpora: Corpus[]) {
   const embed = await makeEmbedder(model, dtype);
   const result: Record<string, Record<string, Metrics>> = {};
   let dim = 0;
 
-  for (const corpus of CORPORA) {
-    const files = walk(corpus.dir, corpus.exts);
-    const names = files.map(f => path.basename(f));
-    const texts = files.map(f => fs.readFileSync(f, 'utf-8'));
+  for (const corpus of corpora) {
+    let names: string[], texts: string[], gts: GroundTruth[];
+    if (corpus.build) {
+      ({ names, texts, gt: gts } = corpus.build());
+    } else {
+      const files = walk(corpus.dir, corpus.exts);
+      names = files.map(f => path.basename(f));
+      texts = files.map(f => fs.readFileSync(f, 'utf-8'));
+      gts = corpus.gt;
+    }
+    const files = names;
     const lexDocs = texts.map(tokenize);
     const docVecs: number[][] = [];
     for (const t of texts) docVecs.push(await embed(t.slice(0, maxChars)));
     dim = docVecs[0].length;
 
     const perMode: Record<string, Metrics[]> = {
-      lexical: [], vector: [], 'rrf 50/50 (current)': [], 'rrf vec .7': [], 'score vec .5': [], 'score vec .7': [],
+      lexical: [], vector: [], 'rrf 50/50 (current)': [], 'rrf vec .7': [], 'score vec .5': [], 'score vec .7': [], 'score top20 .5': [], 'score top20 .4': [],
     };
-    for (const gt of corpus.gt) {
+    for (const gt of gts) {
       const lexScores = bm25(lexDocs, tokenize(gt.query));
       const lexRank = rankOf(lexScores);
       const q = await embed(gt.query);
@@ -189,6 +278,8 @@ async function evalModel(model: string, dtype: string, maxChars: number) {
       put('rrf vec .7', rankOf(rrf([lexRank, vecRank], [0.3, 0.7])));
       put('score vec .5', rankOf(scoreFusion(lexScores, vecScores, 0.5)));
       put('score vec .7', rankOf(scoreFusion(lexScores, vecScores, 0.7)));
+      put('score top20 .5', rankOf(scoreFusionTopN(lexScores, vecScores, 0.5, 20)));
+      put('score top20 .4', rankOf(scoreFusionTopN(lexScores, vecScores, 0.4, 20)));
     }
     result[corpus.name] = {};
     for (const [mode, ms] of Object.entries(perMode)) {
@@ -196,9 +287,10 @@ async function evalModel(model: string, dtype: string, maxChars: number) {
         mrr: mean(ms.map(m => m.mrr)),
         p1: mean(ms.map(m => m.p1)),
         recall5: mean(ms.map(m => m.recall5)),
+        mrrCi: bootstrapCi(ms.map(m => m.mrr)),
       };
     }
-    result[corpus.name]._n = { mrr: corpus.gt.length, p1: files.length, recall5: 0 };
+    result[corpus.name]._n = { mrr: gts.length, p1: files.length, recall5: 0, mrrCi: 0 };
   }
   return { model, dtype, dim, result };
 }
@@ -211,7 +303,7 @@ function print(r: Awaited<ReturnType<typeof evalModel>>) {
     for (const mode of Object.keys(modes).filter(m => m !== '_n')) {
       const m = modes[mode];
       console.log(
-        `    ${mode.padEnd(20)} MRR ${m.mrr.toFixed(3)}   P@1 ${m.p1.toFixed(3)}   R@5 ${m.recall5.toFixed(3)}`
+        `    ${mode.padEnd(20)} MRR ${m.mrr.toFixed(3)} ±${m.mrrCi.toFixed(3)}   P@1 ${m.p1.toFixed(3)}   R@5 ${m.recall5.toFixed(3)}`
       );
     }
   }
@@ -225,11 +317,13 @@ async function main() {
   };
   const dtype = opt('--dtype', 'q8');
   const maxChars = parseInt(opt('--max-chars', '4000'), 10);
+  const which = opt('--corpus', 'fixtures');
+  const corpora = which === 'self' ? [SELF_CORPUS] : which === 'all' ? [...CORPORA, SELF_CORPUS] : CORPORA;
   const models = argv.length ? argv : ['Xenova/all-MiniLM-L6-v2'];
 
   fs.mkdirSync(path.join(ROOT, 'reports/embedding-eval'), { recursive: true });
   for (const model of models) {
-    const r = await evalModel(model, dtype, maxChars);
+    const r = await evalModel(model, dtype, maxChars, corpora);
     print(r);
     fs.writeFileSync(
       path.join(ROOT, 'reports/embedding-eval', model.replace(/[\\/]/g, '__') + '.json'),
