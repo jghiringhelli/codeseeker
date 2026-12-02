@@ -103,11 +103,28 @@ function bm25(docs: string[][], query: string[], k1 = 1.5, b = 0.75): number[] {
 const rankOf = (scores: number[]): number[] =>
   scores.map((s, i) => [s, i] as const).sort((a, b) => b[0] - a[0]).map(x => x[1]);
 
-function rrf(rankings: number[][], k = 60): number[] {
+function rrf(rankings: number[][], weights: number[] = [], k = 60): number[] {
   const n = rankings[0].length;
   const fused = new Array(n).fill(0);
-  for (const r of rankings) r.forEach((doc, pos) => (fused[doc] += 1 / (k + pos + 1)));
+  rankings.forEach((r, ri) =>
+    r.forEach((doc, pos) => (fused[doc] += (weights[ri] ?? 1) / (k + pos + 1)))
+  );
   return fused;
+}
+
+/** Min-max normalise so that scores from different retrievers share a scale. */
+function minmax(xs: number[]): number[] {
+  const lo = Math.min(...xs), hi = Math.max(...xs);
+  return hi > lo ? xs.map(x => (x - lo) / (hi - lo)) : xs.map(() => 0);
+}
+
+/**
+ * Score fusion: unlike RRF it keeps the *magnitude* of each retriever's evidence, so a
+ * lexical retriever that matched nothing useful (flat scores) contributes nothing.
+ */
+function scoreFusion(lex: number[], vec: number[], vecWeight: number): number[] {
+  const l = minmax(lex), v = minmax(vec);
+  return l.map((x, i) => (1 - vecWeight) * x + vecWeight * v[i]);
 }
 
 interface Metrics { mrr: number; p1: number; recall5: number }
@@ -154,16 +171,24 @@ async function evalModel(model: string, dtype: string, maxChars: number) {
     for (const t of texts) docVecs.push(await embed(t.slice(0, maxChars)));
     dim = docVecs[0].length;
 
-    const perMode: Record<string, Metrics[]> = { lexical: [], vector: [], hybrid: [] };
+    const perMode: Record<string, Metrics[]> = {
+      lexical: [], vector: [], 'rrf 50/50 (current)': [], 'rrf vec .7': [], 'score vec .5': [], 'score vec .7': [],
+    };
     for (const gt of corpus.gt) {
-      const lexRank = rankOf(bm25(lexDocs, tokenize(gt.query)));
+      const lexScores = bm25(lexDocs, tokenize(gt.query));
+      const lexRank = rankOf(lexScores);
       const q = await embed(gt.query);
-      const vecRank = rankOf(docVecs.map(d => dot(q, d)));
-      const hybRank = rankOf(rrf([lexRank, vecRank]));
+      const vecScores = docVecs.map(d => dot(q, d));
+      const vecRank = rankOf(vecScores);
       const toNames = (r: number[]) => r.map(i => names[i]);
-      perMode.lexical.push(score(toNames(lexRank), gt.relevant));
-      perMode.vector.push(score(toNames(vecRank), gt.relevant));
-      perMode.hybrid.push(score(toNames(hybRank), gt.relevant));
+      const put = (mode: string, ranking: number[]) =>
+        perMode[mode].push(score(toNames(ranking), gt.relevant));
+      put('lexical', lexRank);
+      put('vector', vecRank);
+      put('rrf 50/50 (current)', rankOf(rrf([lexRank, vecRank], [0.5, 0.5])));
+      put('rrf vec .7', rankOf(rrf([lexRank, vecRank], [0.3, 0.7])));
+      put('score vec .5', rankOf(scoreFusion(lexScores, vecScores, 0.5)));
+      put('score vec .7', rankOf(scoreFusion(lexScores, vecScores, 0.7)));
     }
     result[corpus.name] = {};
     for (const [mode, ms] of Object.entries(perMode)) {
@@ -183,10 +208,10 @@ function print(r: Awaited<ReturnType<typeof evalModel>>) {
   for (const [corpus, modes] of Object.entries(r.result)) {
     const n = modes._n;
     console.log(`  ${corpus}  [${n.mrr} queries, ${n.p1} files]`);
-    for (const mode of ['lexical', 'vector', 'hybrid']) {
+    for (const mode of Object.keys(modes).filter(m => m !== '_n')) {
       const m = modes[mode];
       console.log(
-        `    ${mode.padEnd(8)} MRR ${m.mrr.toFixed(3)}   P@1 ${m.p1.toFixed(3)}   R@5 ${m.recall5.toFixed(3)}`
+        `    ${mode.padEnd(20)} MRR ${m.mrr.toFixed(3)}   P@1 ${m.p1.toFixed(3)}   R@5 ${m.recall5.toFixed(3)}`
       );
     }
   }
