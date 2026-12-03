@@ -20,6 +20,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { AstChunker } from '../src/cli/services/search/ast-chunker';
 import { GROUND_TRUTH, MULTILANG_GT, GroundTruth } from '../tests/benchmarks/ground-truth';
 import { PARAPHRASE_GT, PARAPHRASE_MULTILANG_GT } from '../tests/benchmarks/paraphrase-ground-truth';
 
@@ -239,7 +240,9 @@ const dot = (a: number[], b: number[]) => a.reduce((s, v, i) => s + v * b[i], 0)
 
 // ── main ────────────────────────────────────────────────────────────────────
 
-async function evalModel(model: string, dtype: string, maxChars: number, corpora: Corpus[]) {
+async function evalModel(
+  model: string, dtype: string, maxChars: number, corpora: Corpus[], granularity: 'chunk' | 'file'
+) {
   const embed = await makeEmbedder(model, dtype);
   const result: Record<string, Record<string, Metrics>> = {};
   let dim = 0;
@@ -255,9 +258,25 @@ async function evalModel(model: string, dtype: string, maxChars: number, corpora
       gts = corpus.gt;
     }
     const files = names;
-    const lexDocs = texts.map(tokenize);
+    // Retrieval units. Production indexes AST chunks, not whole files, so by default the
+    // unit is a chunk and a file ranks by its best chunk. `file` granularity (truncated to
+    // maxChars for the embedder, whole file for BM25) is kept to compare with older runs.
+    const unitText: string[] = [];
+    const unitFile: number[] = [];
+    if (granularity === 'chunk') {
+      const chunker = new AstChunker();
+      texts.forEach((t, fi) => {
+        for (const c of chunker.chunk(t, path.extname(names[fi]))) {
+          unitText.push(c.content);
+          unitFile.push(fi);
+        }
+      });
+    } else {
+      texts.forEach((t, fi) => { unitText.push(t); unitFile.push(fi); });
+    }
+    const lexDocs = unitText.map(tokenize);
     const docVecs: number[][] = [];
-    for (const t of texts) docVecs.push(await embed(t.slice(0, maxChars)));
+    for (const t of unitText) docVecs.push(await embed(t.slice(0, maxChars)));
     dim = docVecs[0].length;
 
     const perMode: Record<string, Metrics[]> = {
@@ -269,7 +288,8 @@ async function evalModel(model: string, dtype: string, maxChars: number, corpora
       const q = await embed(gt.query);
       const vecScores = docVecs.map(d => dot(q, d));
       const vecRank = rankOf(vecScores);
-      const toNames = (r: number[]) => r.map(i => names[i]);
+      // Unit ranking -> file ranking: a file appears at the position of its best unit.
+      const toNames = (r: number[]) => [...new Set(r.map(i => names[unitFile[i]]))];
       const put = (mode: string, ranking: number[]) =>
         perMode[mode].push(score(toNames(ranking), gt.relevant));
       put('lexical', lexRank);
@@ -290,7 +310,7 @@ async function evalModel(model: string, dtype: string, maxChars: number, corpora
         mrrCi: bootstrapCi(ms.map(m => m.mrr)),
       };
     }
-    result[corpus.name]._n = { mrr: gts.length, p1: files.length, recall5: 0, mrrCi: 0 };
+    result[corpus.name]._n = { mrr: gts.length, p1: unitText.length, recall5: 0, mrrCi: 0 };
   }
   return { model, dtype, dim, result };
 }
@@ -299,7 +319,7 @@ function print(r: Awaited<ReturnType<typeof evalModel>>) {
   console.log(`\n${r.model}  (dtype=${r.dtype}, dim=${r.dim})`);
   for (const [corpus, modes] of Object.entries(r.result)) {
     const n = modes._n;
-    console.log(`  ${corpus}  [${n.mrr} queries, ${n.p1} files]`);
+    console.log(`  ${corpus}  [${n.mrr} queries, ${n.p1} units]`);
     for (const mode of Object.keys(modes).filter(m => m !== '_n')) {
       const m = modes[mode];
       console.log(
@@ -317,13 +337,14 @@ async function main() {
   };
   const dtype = opt('--dtype', 'q8');
   const maxChars = parseInt(opt('--max-chars', '4000'), 10);
+  const granularity = opt('--granularity', 'chunk') as 'chunk' | 'file';
   const which = opt('--corpus', 'fixtures');
   const corpora = which === 'self' ? [SELF_CORPUS] : which === 'all' ? [...CORPORA, SELF_CORPUS] : CORPORA;
   const models = argv.length ? argv : ['Xenova/all-MiniLM-L6-v2'];
 
   fs.mkdirSync(path.join(ROOT, 'reports/embedding-eval'), { recursive: true });
   for (const model of models) {
-    const r = await evalModel(model, dtype, maxChars, corpora);
+    const r = await evalModel(model, dtype, maxChars, corpora, granularity);
     print(r);
     fs.writeFileSync(
       path.join(ROOT, 'reports/embedding-eval', model.replace(/[\\/]/g, '__') + '.json'),
